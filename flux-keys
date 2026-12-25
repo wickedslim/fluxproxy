@@ -1,0 +1,427 @@
+#!/usr/bin/python3 -I
+"""FluxProxy key manager for a dedicated, forwarding-only OpenSSH account."""
+import argparse
+import base64
+import fcntl
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path("/root/FluxProxy")
+CONFIG = ROOT / "server.json"
+BIN = Path("/usr/local/sbin/flux-keys")
+HOST = Path("/etc/ssh/ssh_host_ed25519_key.pub")
+TARGET = "127.0.0.1:18081"
+USER = "fluxgate"
+HEADER = b"FluxProxy/2\n"
+NAME = r"[a-z0-9][a-z0-9_-]{0,31}"
+OPTIONS = 'restrict,port-forwarding,permitopen="' + TARGET + '",command="/usr/sbin/nologin"'
+KEY = re.compile(rb'(?:^|[ \t])ssh-ed25519[ \t]+([A-Za-z0-9+/=]+)(?:[ \t]+(.*))?$')
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def run(*args, capture=False):
+    return subprocess.run(args, check=True, text=True, stdout=subprocess.PIPE if capture else None).stdout
+
+
+def write(path, data, mode=0o600, replace=False, owner=None):
+    """Atomic install. Refuse collisions unless updating a known file."""
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".flux-")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            if owner:
+                os.fchown(fd, *owner)
+            os.fchmod(fd, mode)
+            f.write(data)
+            f.flush()
+            os.fsync(fd)
+        if replace:
+            os.replace(tmp, path)
+        else:
+            os.link(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+def profile(address, user, host):
+    from cryptography.hazmat.primitives import serialization as ser
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    key = Ed25519PrivateKey.generate()
+    seed = key.private_bytes(ser.Encoding.Raw, ser.PrivateFormat.Raw, ser.NoEncryption())
+    public = key.public_key().public_bytes(ser.Encoding.OpenSSH, ser.PublicFormat.OpenSSH)
+    obj = dict(Version=1, Address=address, User=user, ProxyPort=18081,
+               HostKey=host, Seed=base64.b64encode(seed).decode())
+    raw = json.dumps(obj, separators=(",", ":")).encode()
+    return HEADER + hashlib.sha256(raw).digest() + raw, public
+
+
+def decode_public(blob):
+    raw = base64.b64decode(blob, validate=True)
+    require(len(raw) == 51 and raw[:19] == b"\0\0\0\x0bssh-ed25519\0\0\0\x20", "Некорректный ключ Ed25519")
+    return raw
+
+
+def entries(lines):
+    found = {}
+    for i, line in enumerate(lines):
+        trimmed = line.strip()
+        if not trimmed or trimmed.startswith(b"#"):
+            continue
+        m = KEY.search(trimmed)
+        require(m, "Неизвестный формат authorized_keys. Изменения отменены.")
+        digest = hashlib.sha256(decode_public(m[1])).digest()
+        ident = digest.hex()[:16]
+        comment = (m[2] or b"").decode("ascii", "ignore")
+        label = comment if re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,40}", comment) else "existing"
+        require(ident not in found, "Повтор ключа в authorized_keys")
+        found[ident] = (i, label, base64.b64encode(digest).decode().rstrip("="))
+    return found
+
+
+def show(table):
+    print("ID                Имя                               Отпечаток")
+    for ident, (_, label, fp) in table.items():
+        print(f"{ident}  {label:32}  SHA256:{fp[:12]}…")
+    if not table:
+        print("Ключей нет.")
+
+
+def change(path, before, after):
+    st = path.lstat()
+    require(stat.S_ISREG(st.st_mode) and path.read_bytes() == before, "Ключи изменены извне, повтори операцию.")
+    write(path, after, replace=True, owner=(st.st_uid, st.st_gid))
+
+
+def add(path, cfg, name, test_dir=None):
+    require(re.fullmatch(NAME, name), "Имя от 1 до 32 символов, латиница a–z, цифры, дефис или подчёркивание.")
+    before = path.read_bytes()
+    table = entries(before.splitlines())
+    label = "flux-" + name
+    require(all(v[1] != label for v in table.values()), "Такое имя уже занято.")
+    file = (test_dir or ROOT) / (name + ".flux")
+    data, public = profile(cfg["address"], cfg["user"], cfg["host"])
+    new = OPTIONS.encode() + b" " + public + b" " + label.encode() + b"\n"
+    ident = next(iter(entries([new])))
+    require(ident not in table, "Повтор ключа")
+    write(file, data)
+    try:
+        change(path, before, before + (b"\n" if before and not before.endswith(b"\n") else b"") + new)
+    except Exception:
+        file.unlink()
+        raise
+    if not test_dir:
+        print(f"Создан {ident} — {file}\nСкачай через SFTP. Файл даёт доступ без пароля.")
+    return ident
+
+
+def revoke(path, ident, yes=False):
+    before = path.read_bytes()
+    lines = before.splitlines(keepends=True)
+    table = entries(lines)
+    require(ident in table, "ID не найден. Проверь flux-keys list.")
+    i, label, fp = table[ident]
+    if not yes and input(f"Отозвать {label} ({ident}, SHA256:{fp[:12]}…)? Введи да: ").strip().lower() not in ("да", "yes"):
+        print("Отменено.")
+        return False
+    del lines[i]
+    change(path, before, b"".join(lines))
+    print("Новые подключения запрещены. Уже открытые туннели сохраняются до разрыва.")
+    return True
+
+
+def self_test(auth, cfg):
+    """Issue a one-use key in a private directory. Always revoke it on exit."""
+    import secrets
+    import select
+    from cryptography.hazmat.primitives import serialization as ser
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    before = auth.read_bytes()
+    with tempfile.TemporaryDirectory(dir=ROOT) as folder:
+        folder = Path(folder)
+        name = "test-" + secrets.token_hex(6)
+        ident = add(auth, cfg, name, test_dir=folder)
+        try:
+            body = (folder / (name + ".flux")).read_bytes()[len(HEADER)+32:]
+            key = Ed25519PrivateKey.from_private_bytes(base64.b64decode(json.loads(body)["Seed"]))
+            write(folder/"identity", key.private_bytes(ser.Encoding.PEM, ser.PrivateFormat.OpenSSH, ser.NoEncryption()))
+            write(folder/"known", ("flux-test ssh-ed25519 " + cfg["host"] + "\n").encode())
+            ssh = os.environ.get("SSH_CONNECTION", "").split()
+            port = ssh[3] if len(ssh) == 4 else cfg["address"].rsplit(":", 1)[1]
+            args = ["ssh", "-F", "/dev/null", "-p", port, "-i", str(folder/"identity"),
+                    "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
+                    "-o", "ConnectTimeout=6", "-o", "HostKeyAlias=flux-test",
+                    "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile="+str(folder/"known"),
+                    "-W", TARGET, cfg["user"]+"@127.0.0.1"]
+            with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as p:
+                try:
+                    p.stdin.write(b"CONNECT www.google.com:443 HTTP/1.1\r\nHost: www.google.com:443\r\n\r\n")
+                    p.stdin.flush()
+                    require(select.select([p.stdout], [], [], 12)[0] and b" 200 " in os.read(p.stdout.fileno(), 1024),
+                            "Не получен ответ CONNECT 200.")
+                    print("SSH + CONNECT 200 OK")
+                finally:
+                    if p.poll() is None:
+                        p.terminate()
+        finally:
+            revoke(auth, ident, True)
+        require(auth.read_bytes() == before, "Проверь список ключей после теста.")
+        denied = subprocess.run(args, input=b"", capture_output=True, timeout=10,
+                                env=dict(os.environ, LC_ALL="C"))
+        require(denied.returncode == 255 and b"Permission denied" in denied.stderr, "Не подтверждён отказ после отзыва.")
+        print("OK: тестовый ключ отозван, вход отклонён. Исходный список совпадает.")
+
+
+def hostkey():
+    algo, blob, *_ = HOST.read_text().split()
+    require(algo == "ssh-ed25519", "Нужен ключ хоста Ed25519")
+    decode_public(blob)
+    return blob
+
+
+def endpoint(host, port):
+    ssh = os.environ.get("SSH_CONNECTION", "").split()
+    if not host and len(ssh) == 4:
+        host = ssh[2]
+    require(host, "Укажи --host с публичным IP сервера.")
+    ip = ipaddress.ip_address(host)
+    require(ip.is_global and not ip.is_multicast and "%" not in host, "Укажи публичный адрес через --host.")
+    if port is None:
+        port = int(ssh[3]) if len(ssh) == 4 else 22
+    require(1 <= port <= 65535, "Проверь SSH-порт.")
+    return f"[{ip}]:{port}" if ip.version == 6 else f"{ip}:{port}"
+
+
+def check_user(user):
+    require(re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", user), "Проверь имя SSH-пользователя")
+    account = pwd.getpwnam(user)
+    require(account.pw_uid > 0 and account.pw_shell in ("/usr/sbin/nologin", "/sbin/nologin", "/bin/false"),
+            "Нужен отдельный пользователь без оболочки.")
+    home = Path(account.pw_dir)
+    auth = home / ".ssh" / "authorized_keys"
+    for p in (home, auth.parent, auth):
+        st = p.lstat()
+        require(not p.is_symlink() and st.st_uid in (0, account.pw_uid) and not st.st_mode & 0o022,
+                "Небезопасный путь " + str(p))
+    require(auth.is_file() and auth.resolve() == auth, "Проверь путь authorized_keys")
+    out = run("sshd", "-T", "-C", f"user={user},host=localhost,addr=127.0.0.1", capture=True)
+    settings = dict(line.split(" ", 1) for line in out.splitlines() if " " in line)
+    for k, v in {"maxsessions":"0", "allowtcpforwarding":"local", "permitopen":TARGET,
+                 "allowstreamlocalforwarding":"no", "allowagentforwarding":"no"}.items():
+        require(settings.get(k) == v, f"Нужна настройка SSH {k} {v}")
+    require(".ssh/authorized_keys" in settings.get("authorizedkeysfile", "").split(), "Нестандартный путь ключей")
+    return auth
+
+
+def check_proxy():
+    sockets = run("ss", "-H", "-ltn", "sport = :18081", capture=True).splitlines()
+    require([x.split()[3] for x in sockets] == [TARGET], "Прокси должен слушать только " + TARGET)
+
+
+def dependencies(fresh):
+    packages = []
+    try:
+        import cryptography
+    except ImportError:
+        packages.append("python3-cryptography")
+    if fresh and not shutil.which("tinyproxy"):
+        packages.append("tinyproxy-bin")
+    if packages:
+        run("apt-get", "update")
+        run("apt-get", "install", "-y", "--no-install-recommends", *packages)
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+
+def setup_server():
+    drop = Path("/etc/ssh/sshd_config.d/91-flux-keys.conf")
+    unit = Path("/etc/systemd/system/flux-tinyproxy.service")
+    conf = Path("/etc/flux-tinyproxy.conf")
+    require(not any(p.exists() for p in (drop, unit, conf)), "Есть конфигурация FluxProxy. Проверь её перед установкой.")
+    require(not run("ss", "-H", "-ltn", "sport = :18081", capture=True).strip(), "Порт 18081 занят.")
+    require(not any(u.pw_name == USER for u in pwd.getpwall()), "Пользователь fluxgate уже существует.")
+    require(not os.path.lexists("/home/" + USER), "Домашняя папка fluxgate уже существует.")
+    run("sshd", "-t")
+    run("systemctl", "is-active", "--quiet", "ssh.service")
+    dependencies(True)
+    tiny = shutil.which("tinyproxy")
+    require(tiny and tiny.startswith("/usr/"), "Проверь установку tinyproxy-bin.")
+    with tempfile.TemporaryDirectory() as skel:
+        run("useradd", "--system", "--create-home", "--home-dir", "/home/" + USER, "--skel", skel,
+            "--user-group", "--shell", "/usr/sbin/nologin", USER)
+    try:
+        configure(drop, unit, conf, tiny)
+    except (Exception, KeyboardInterrupt):
+        if unit.exists():
+            subprocess.run(["systemctl", "disable", "--now", unit.name])
+            unit.unlink()
+            subprocess.run(["systemctl", "daemon-reload"])
+        conf.unlink(missing_ok=True)
+        if drop.exists():
+            drop.unlink()
+            run("sshd", "-t")
+            run("systemctl", "reload", "ssh.service")
+        subprocess.run(["userdel", USER])
+        home = Path("/home") / USER
+        (home/".ssh"/"authorized_keys").unlink(missing_ok=True)
+        if (home/".ssh").exists():
+            (home/".ssh").rmdir()
+        if home.exists():
+            home.rmdir()
+        raise
+
+
+def configure(drop, unit, conf, tiny):
+    import time
+    account = pwd.getpwnam(USER)
+    directory = Path(account.pw_dir) / ".ssh"
+    directory.mkdir(mode=0o700)
+    os.chown(directory, account.pw_uid, account.pw_gid)
+    write(directory/"authorized_keys", b"", owner=(account.pw_uid, account.pw_gid))
+    write(drop, f"""Match User {USER}
+    AuthenticationMethods publickey
+    PasswordAuthentication no
+    MaxSessions 0
+    AllowTcpForwarding local
+    PermitOpen {TARGET}
+    AllowStreamLocalForwarding no
+    AllowAgentForwarding no
+    X11Forwarding no
+    PermitTTY no
+    PermitTunnel no
+    PermitUserRC no
+Match all
+""".encode(), 0o644)
+    run("sshd", "-t")
+    check_user(USER)
+    run("systemctl", "reload", "ssh.service")
+    write(conf, b"""Port 18081
+Listen 127.0.0.1
+Allow 127.0.0.1
+Timeout 600
+MaxClients 128
+LogLevel Error
+DisableViaHeader Yes
+ConnectPort 443
+""", 0o644)
+    write(unit, f"""[Unit]
+Description=FluxProxy local HTTP proxy
+After=network.target
+[Service]
+DynamicUser=yes
+ExecStart={tiny} -d -c {conf}
+Restart=on-failure
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=169.254.0.0/16 fe80::/10
+[Install]
+WantedBy=multi-user.target
+""".encode(), 0o644)
+    run("systemctl", "daemon-reload")
+    run("systemctl", "enable", "--now", unit.name)
+    time.sleep(1)
+    run("systemctl", "is-active", "--quiet", unit.name)
+    check_proxy()
+
+
+def register(args):
+    require(not CONFIG.exists() and not BIN.exists(), "Утилита уже установлена. Запусти flux-keys.")
+    address = endpoint(args.host, args.port)
+    host = hostkey()
+    if args.action == "setup":
+        require(re.fullmatch(NAME, args.name), "Проверь имя ключа.")
+        require(not (ROOT / (args.name + ".flux")).exists(), "Файл уже существует.")
+        setup_server()
+        user = USER
+    else:
+        user = args.user
+        check_user(user)
+        check_proxy()
+        dependencies(False)
+    cfg = dict(user=user, host=host, address=address)
+    auth = check_user(user)
+    entries(auth.read_bytes().splitlines())
+    BIN.parent.mkdir(exist_ok=True, parents=True)
+    write(BIN, Path(__file__).read_bytes(), 0o755)
+    try:
+        write(CONFIG, json.dumps(cfg).encode())
+    except Exception:
+        BIN.unlink()
+        raise
+    print("Установлено. Для управления запусти flux-keys.")
+    return cfg, auth
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Серверная утилита FluxProxy")
+    commands = parser.add_subparsers(dest="action")
+    for action in ("setup", "attach"):
+        sub = commands.add_parser(action)
+        sub.add_argument("name" if action=="setup" else "user")
+        sub.add_argument("--host")
+        sub.add_argument("--port", type=int)
+    commands.add_parser("list")
+    commands.add_parser("self-test")
+    commands.add_parser("add").add_argument("name")
+    rev = commands.add_parser("revoke")
+    rev.add_argument("id")
+    rev.add_argument("--yes", action="store_true")
+    args = parser.parse_args()
+    require(os.geteuid()==0, "Открой терминал сервера от root.")
+    os.umask(0o077)
+    os.environ["PATH"] = "/usr/sbin:/usr/bin:/sbin:/bin"
+    ROOT.mkdir(mode=0o700, exist_ok=True)
+    require(not ROOT.is_symlink() and ROOT.stat().st_uid==0 and not ROOT.stat().st_mode & 0o077, "Проверь права /root/FluxProxy.")
+    lock = (ROOT / ".lock").open("a")
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    if args.action in ("setup", "attach"):
+        cfg, auth = register(args)
+        if args.action == "setup":
+            add(auth, cfg, args.name)
+        return
+    cfg = json.loads(CONFIG.read_text())
+    auth = check_user(cfg["user"])
+    action = args.action
+    if action == "self-test":
+        return self_test(auth, cfg)
+    if action in (None, "list"):
+        show(entries(auth.read_bytes().splitlines()))
+        if action == "list":
+            return
+        action = {"1":"add", "2":"revoke"}.get(input("\n1 — создать ключ   2 — отозвать   Enter — выйти\nВыбор: ").strip())
+    if action == "add":
+        require(hostkey() == cfg["host"], "Изменился ключ хоста. Проверь сервер.")
+        check_proxy()
+        add(auth, cfg, args.name if args.action else input("Имя ключа (например, alex): ").strip())
+    elif action == "revoke":
+        ident = args.id if args.action else input("ID из первого столбца: ").strip()
+        if revoke(auth, ident, getattr(args, "yes", False)) and not args.action:
+            print("Можно разорвать все SSH-туннели этой учётной записи, включая туннели других друзей.")
+            if input("Для этого введи отключить-всех. Enter — оставить соединения: ").strip() == "отключить-всех":
+                uid = pwd.getpwnam(cfg["user"]).pw_uid
+                require(uid > 0, "Неверный пользователь")
+                result = subprocess.run(["pkill", "-TERM", "-u", str(uid), "-x", "sshd|sshd-session|sshd-auth"])
+                require(result.returncode in (0, 1), "Не удалось отключить сеансы.")
+                print("Отправлен запрос на отключение." if not result.returncode else "Активных сеансов нет.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, KeyError, OSError, ImportError, subprocess.CalledProcessError, EOFError, KeyboardInterrupt) as exc:
+        sys.exit(f"Операция остановлена. {exc}")
