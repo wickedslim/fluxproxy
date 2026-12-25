@@ -102,7 +102,9 @@ def show(table):
 def change(path, before, after):
     st = path.lstat()
     require(stat.S_ISREG(st.st_mode) and path.read_bytes() == before, "Ключи изменены извне, повтори операцию.")
-    write(path, after, replace=True, owner=(st.st_uid, st.st_gid))
+    require(not st.st_mode & 0o022, "Небезопасные права authorized_keys")
+    require(not any(x.startswith("system.posix_acl") for x in os.listxattr(path)), "Файл с ACL требует ручной настройки")
+    write(path, after, mode=stat.S_IMODE(st.st_mode) & 0o666, replace=True, owner=(st.st_uid, st.st_gid))
 
 
 def add(path, cfg, name, test_dir=None):
@@ -216,6 +218,7 @@ def check_user(user):
         require(not p.is_symlink() and st.st_uid in (0, account.pw_uid) and not st.st_mode & 0o022,
                 "Небезопасный путь " + str(p))
     require(auth.is_file() and auth.resolve() == auth, "Проверь путь authorized_keys")
+    run("runuser", "-u", user, "--", "/usr/bin/test", "-r", str(auth))
     out = run("sshd", "-T", "-C", f"user={user},host=localhost,addr=127.0.0.1", capture=True)
     settings = dict(line.split(" ", 1) for line in out.splitlines() if " " in line)
     for k, v in {"maxsessions":"0", "allowtcpforwarding":"local", "permitopen":TARGET,
